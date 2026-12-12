@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -83,9 +84,17 @@ def _check_existing_outputs(data_dir, fixture_text):
     input_path = data_dir / "synthetic-input.json"
     review_path = data_dir / "synthetic-review.json"
     manifest_path = data_dir / "demo-manifest.json"
-    for path in (input_path, review_path, manifest_path):
+    state_path = data_dir / "state" / "papers.json"
+    if state_path.parent.is_symlink():
+        raise ValueError("Refusing a linked demo state directory; use a fresh demo directory")
+    for path in (input_path, review_path, manifest_path, state_path):
         if path.is_symlink() or (path.exists() and (not path.is_file() or path.stat().st_nlink != 1)):
             raise ValueError("Refusing to overwrite a linked or non-file demo output: " + str(path))
+    if state_path.exists():
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        papers = state.get("papers") if isinstance(state, dict) else None
+        if not isinstance(papers, dict) or not SYNTHETIC_IDS.issuperset(papers):
+            raise ValueError("Existing collection state contains non-demo data; use a fresh demo directory")
     if input_path.exists() and input_path.read_text(encoding="utf-8") != fixture_text:
         raise ValueError("Existing synthetic-input.json differs from the bundled fixture; use a fresh demo directory")
     if not review_path.exists():
@@ -132,10 +141,15 @@ def run_demo(data_dir):
         if collected.get("status") not in {"complete", "success"}:
             raise ValueError("Offline collection did not complete: " + str(collected.get("status")))
         papers_path = Path(collected["paths"]["papers"])
-        review = scout.prepare(papers_path, review_path, overwrite=True)
-        fill_synthetic_review(review)
-        scout._write_json(review_path, review)
-        rendered = scout.render(review_path, data_dir, top=2)
+        # A failed render must leave the last review and its ownership hash usable.
+        with tempfile.TemporaryDirectory(dir=data_dir, prefix=".demo-") as staging:
+            staged_review = Path(staging) / review_path.name
+            review = scout.prepare(papers_path, staged_review)
+            fill_synthetic_review(review)
+            scout._write_json(staged_review, review)
+            rendered = scout.render(staged_review, data_dir, top=2)
+            review_text = staged_review.read_text(encoding="utf-8")
+            review_hash = hashlib.sha256(staged_review.read_bytes()).hexdigest()
         if rendered["status"] != "complete" or rendered["scored"] != 2:
             raise ValueError("Synthetic review did not produce two complete fictional candidates")
         manifest = {
@@ -147,12 +161,16 @@ def run_demo(data_dir):
             "input": str(input_path),
             "papers": str(papers_path),
             "review": str(review_path),
-            "review_sha256": hashlib.sha256(review_path.read_bytes()).hexdigest(),
+            "review_sha256": review_hash,
             "report": rendered["report"],
             "evidence": rendered["evidence"],
             "profiles": rendered["profiles"],
         }
-        scout._write_json(manifest_path, manifest)
+        _check_existing_outputs(data_dir, fixture_text)
+        scout._commit_render({
+            review_path: review_text,
+            manifest_path: json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        }, [], data_dir)
         print(json.dumps({"status": "complete", "synthetic_demo": True, "manifest": str(manifest_path), "report": rendered["report"]}, ensure_ascii=False))
         return 0
     except (OSError, ValueError, KeyError, TypeError) as exc:

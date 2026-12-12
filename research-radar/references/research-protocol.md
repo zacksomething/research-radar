@@ -26,6 +26,10 @@ Dates: `checked_at` and non-null `source_date` accept ISO dates (`YYYY-MM-DD`) o
 
 ## Field and validation contract
 
+Give papers, people, and companies distinct IDs throughout the packet. Reuse the same person's ID across papers. If a role becomes uncertain, update the relationship status and record the conflicting evidence. Only a verified relationship supports reporting the role as fact.
+
+Keep the candidates created by `prepare --per-author`, including each original `author_index`. Mark unfinished candidates as `needs_review`. For a paper with no named authors, retain its single unassigned candidate.
+
 The CLI enforces these exact rules per candidate (errors include `[candidate <id> / <paper_id>]`):
 
 | Section | Required fields when active | Required `entity_ids` binding | Allowed `evidence.kind` |

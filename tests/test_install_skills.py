@@ -25,8 +25,10 @@ class InstallSkillsTests(unittest.TestCase):
 
     def _sources(self, root):
         for name in installer.NAMES:
-            (root / name).mkdir(parents=True)
-            (root / name / "SKILL.md").write_text("new " + name, encoding="utf-8")
+            for relative in installer.REQUIRED_FILES:
+                path = root / name / relative
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("new " + name, encoding="utf-8")
 
     def _previous(self):
         for name in installer.NAMES:
@@ -70,6 +72,16 @@ class InstallSkillsTests(unittest.TestCase):
         before = self._snapshot(self.target)
         shutil.rmtree(self.root / "research-radar")
         with self.assertRaises(ValueError):
+            installer.install(self.root, self.target, replace=True)
+        self.assertEqual(self._snapshot(self.target), before)
+
+    def test_incomplete_upgrade_preserves_old_and_legacy_skills(self):
+        self._previous()
+        self._previous_legacy()
+        before = self._snapshot(self.target)
+        protocol = self.root / "research-radar" / "references" / "research-protocol.md"
+        protocol.unlink()
+        with self.assertRaisesRegex(ValueError, "research-protocol.md"):
             installer.install(self.root, self.target, replace=True)
         self.assertEqual(self._snapshot(self.target), before)
 

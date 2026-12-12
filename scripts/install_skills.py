@@ -9,6 +9,8 @@ import tempfile
 
 NAMES = ("research-radar",)
 LEGACY_NAMES = ("paper-sweep", "talent-scout")
+REQUIRED_FILES = ("SKILL.md", "references/research-protocol.md",
+                  "resources/clusters.yml", "resources/scout_rubric.yml")
 
 
 def install(root, target, replace=False):
@@ -18,8 +20,12 @@ def install(root, target, replace=False):
     destinations = [target / name for name in NAMES]
     legacy_destinations = [target / name for name in LEGACY_NAMES]
     for source in sources:
-        if source.is_symlink() or not source.is_dir() or not (source / "SKILL.md").is_file():
+        if source.is_symlink() or not source.is_dir():
             raise ValueError("Missing or invalid source skill: " + str(source))
+        for relative in REQUIRED_FILES:
+            path = source / relative
+            if not path.is_file() or not path.stat().st_size:
+                raise ValueError("Missing or empty required skill file: " + str(path))
     for dest in destinations + legacy_destinations:
         if dest.is_symlink():
             raise ValueError("Refusing to replace a symlink: " + str(dest))

@@ -15,6 +15,8 @@ import urllib.parse
 import urllib.request
 import uuid
 import xml.etree.ElementTree as ET
+from collections import Counter
+from functools import lru_cache
 from pathlib import Path
 
 from . import __version__
@@ -28,6 +30,7 @@ ARXIV_PATTERN = re.compile(r'((?:\d{4}\.\d{4,5}|[a-z][a-z.-]*/\d{7}))(?:v([1-9]\
 ARXIV_HOSTS = {'arxiv.org', 'www.arxiv.org', 'export.arxiv.org'}
 RESERVED_CLUSTER_NAMES = {'all', 'unclassified'}
 CASE_SENSITIVE_BENCHMARKS = {'BEHAVIOR', 'MATH', 'CALVIN', 'DROID'}
+BUZZWORDS = re.compile(r'\b(?:novel|innovative|comprehensive|extensive|remarkable|promising|powerful|effective|robust)\b')
 
 
 def utc_yesterday():
@@ -52,6 +55,32 @@ def atomic_text(path, value):
 
 def atomic_json(path, value):
     atomic_text(path, json.dumps(value, ensure_ascii=False, indent=2) + '\n')
+
+
+def _publish_run(paths, run, papers, previous_state):
+    """Commit run.json last so its presence signals that the sweep finished."""
+    manifest = {'schema_version': SCHEMA_VERSION, **run, 'paths': paths}
+    run_path = Path(paths['run'])
+    if run['status'] == 'failed':
+        atomic_json(run_path, manifest)
+        return
+    state_path = Path(paths['state'])
+    updated = dict(previous_state['papers']) if previous_state else {}
+    updated.update({paper['id']: paper for paper in papers})
+    # Stage the manifest before advancing change tracking. Only the final rename
+    # remains once the new state is visible.
+    with tempfile.TemporaryDirectory(dir=run_path.parent) as staging:
+        staged = Path(staging) / run_path.name
+        atomic_json(staged, manifest)
+        atomic_json(state_path, {'schema_version': SCHEMA_VERSION, 'papers': updated})
+        try:
+            os.replace(staged, run_path)
+        except OSError:
+            if previous_state is None:
+                state_path.unlink()
+            else:
+                atomic_json(state_path, previous_state)
+            raise
 
 
 def load_config(path):
@@ -201,7 +230,7 @@ def normalize_paper(raw, source=None):
     }
 
 
-def parse_arxiv_xml(payload):
+def _arxiv_page(payload):
     root = ET.fromstring(payload)
     if root.tag not in (ATOM + 'feed', 'feed'):
         raise ValueError('arXiv did not return an Atom feed.')
@@ -222,8 +251,15 @@ def parse_arxiv_xml(payload):
         for item in entry.findall(ns + 'link'):
             if item.get('title') == 'pdf' or item.get('type') == 'application/pdf':
                 pdf = item.get('href', '')
-        papers.append(normalize_paper({'title': content('title'), 'abstract': content('summary'), 'url': link, 'pdf_url': pdf, 'authors': authors, 'published': content('published'), 'updated': content('updated')}, 'arxiv'))
+        papers.append({'title': content('title'), 'abstract': content('summary'), 'url': link,
+                       'pdf_url': pdf, 'authors': authors, 'published': content('published'),
+                       'updated': content('updated')})
     return papers, total
+
+
+def parse_arxiv_xml(payload):
+    raw, total = _arxiv_page(payload)
+    return [normalize_paper(item, 'arxiv') for item in raw], total
 
 
 class FetchError(Exception):
@@ -280,33 +316,42 @@ def fetch_arxiv(cfg, start, end, client, max_results):
     categories = settings.get('categories', ['cs.AI', 'cs.LG', 'cs.RO', 'cs.CV', 'cs.CL', 'cs.MA', 'cs.HC', 'cs.NE'])
     base = settings.get('base_url', 'https://export.arxiv.org/api/query')
     query = '(%s) AND submittedDate:[%s0000 TO %s2359]' % (' OR '.join('cat:' + str(c) for c in categories), start.strftime('%Y%m%d'), end.strftime('%Y%m%d'))
+    offset = 0
     try:
-        while len(papers) < max_results:
-            page_size = min(200, max_results - len(papers))
-            params = urllib.parse.urlencode({'search_query': query, 'start': len(papers), 'max_results': page_size, 'sortBy': 'submittedDate', 'sortOrder': 'descending'})
+        while offset < max_results:
+            page_size = min(200, max_results - offset)
+            params = urllib.parse.urlencode({'search_query': query, 'start': offset, 'max_results': page_size, 'sortBy': 'submittedDate', 'sortOrder': 'descending'})
             payload, attempts = client.get(base + ('&' if '?' in base else '?') + params)
             result['attempts'] += attempts
-            page, total = parse_arxiv_xml(payload)
-            papers.extend(page[:page_size])
+            page, total = _arxiv_page(payload)
+            for index, raw in enumerate(page[:page_size], offset + 1):
+                try:
+                    papers.append(normalize_paper(raw, 'arxiv'))
+                except ValueError as exc:
+                    result['errors'].append('arXiv record %d: %s' % (index, exc))
+            # Offsets and advertised totals count feed entries, including rejected ones.
+            offset += len(page)
             if len(page) > page_size:
                 result['truncated'] = True
                 break
             if total is not None:
                 result['available_count'] = total
             if not page or len(page) < page_size:
-                if total is not None and len(papers) < total:
+                if total is not None and offset < total:
                     result['truncated'] = True
                     result['errors'].append('arXiv returned a short page before its advertised total was reached.')
                 break
-            if total is not None and len(papers) >= total:
+            if total is not None and offset >= total:
                 break
-            if len(papers) >= max_results:
+            if offset >= max_results:
                 result['truncated'] = True
                 break
     except (FetchError, ValueError, ET.ParseError, TypeError) as exc:
         _failure(result, exc, papers)
     result['count'] = len(papers)
-    if result['truncated'] and result['status'] == 'success':
+    if result['errors']:
+        result['status'] = 'partial' if papers else 'failed'
+    elif result['truncated']:
         result['status'] = 'partial'
     return papers, result
 
@@ -402,21 +447,39 @@ def import_file(path, max_results):
     return papers, result
 
 
+@lru_cache(maxsize=512)
+def _keyword_pattern(keywords, case_sensitive):
+    # A cluster only needs one hit. Scan the abstract once per rule group.
+    alternatives = []
+    for keyword in keywords:
+        parts = re.split(r'[\s_-]+', keyword.strip())
+        alternatives.append(r'[\s_-]+'.join(re.escape(part) for part in parts))
+    pattern = r'(?<!\w)(?:' + '|'.join(alternatives) + r')(?!\w)'
+    return re.compile(pattern, 0 if case_sensitive else re.IGNORECASE)
+
+
 def keyword_match(keyword, text, case_sensitive=False):
-    parts = re.split(r'[\s_-]+', keyword.strip())
-    pattern = r'(?<!\w)' + r'[\s_-]+'.join(re.escape(p) for p in parts) + r'(?!\w)'
-    flags = 0 if case_sensitive else re.IGNORECASE
-    return re.search(pattern, text, flags) is not None
+    return _keyword_pattern((keyword,), case_sensitive).search(text) is not None
+
+
+def _matches_any(keywords, text, case_sensitive=False):
+    return bool(keywords) and _keyword_pattern(tuple(keywords), case_sensitive).search(text) is not None
+
+
+def _mentioned_terms(terms, text, exact=()):
+    # Skip per-term scans on a miss, but preserve order and overlapping hits.
+    if not _matches_any(terms, text):
+        return []
+    return [term for term in terms if keyword_match(term, text, case_sensitive=term in exact)]
 
 
 def matching_clusters(paper, clusters):
     text = paper['title'] + ' ' + paper['abstract']
     matched = []
     for name, definition in clusters.items():
-        inc = any(keyword_match(k, text) for k in definition.get('include', []) or [])
-        inc_exact = any(keyword_match(k, text, case_sensitive=True) for k in definition.get('include_case_sensitive', []) or [])
-        exc = any(keyword_match(k, text) for k in definition.get('exclude', []) or [])
-        if (inc or inc_exact) and not exc:
+        included = (_matches_any(definition.get('include'), text)
+                    or _matches_any(definition.get('include_case_sensitive'), text, case_sensitive=True))
+        if included and not _matches_any(definition.get('exclude'), text):
             matched.append(name)
     return matched
 
@@ -438,11 +501,11 @@ def score_paper(paper, weights):
     elif available and not re.search(r'\bcode\s+(?:is\s+)?not\s+(?:yet\s+)?available\b', lower):
         add('code_available_claim', 'code_released', 3.0)
     benchmarks = ('COCO', 'ImageNet', 'AGIBench', 'BridgeV2', 'LIBERO', 'CALVIN', 'RLBench', 'RoboCasa', 'BEHAVIOR', 'MT-Bench', 'HumanEval', 'SWE-Bench', 'GSM8K', 'MATH', 'ARC-AGI', 'MMLU', 'MMBench', 'VideoMME', 'EgoSchema', 'Open-X-Embodiment', 'DROID', 'TongVerse')
-    found = [b for b in benchmarks if keyword_match(b, text, case_sensitive=(b in CASE_SENSITIVE_BENCHMARKS))]
+    found = _mentioned_terms(benchmarks, text, CASE_SENSITIVE_BENCHMARKS)
     if found:
         add('benchmark_mentioned:' + ','.join(found), 'benchmark_named', 1.5)
     baselines = ('LLaVA', 'Qwen', 'DeepSeek', 'LLaMA', 'pi-0', 'OpenVLA', 'RT-2', 'diffusion policy', 'RDT', 'GR00T', 'RoboVLM')
-    found = [b for b in baselines if keyword_match(b, text)]
+    found = _mentioned_terms(baselines, text)
     if re.search(r'(?<!\w)ACT(?!\w)', text):
         found.append('ACT')
     if found:
@@ -460,11 +523,10 @@ def score_paper(paper, weights):
         if key not in seen_hype and keyword_match(word, text):
             seen_hype.add(key)
             add('hype_term:' + word, 'hype_penalty', -1.0)
-    buzz = ('novel', 'innovative', 'comprehensive', 'extensive', 'remarkable', 'promising', 'powerful', 'effective', 'robust')
     abstract_words = paper['abstract'].split()
     if abstract_words:
         abstract_lower = paper['abstract'].lower()
-        count = sum(len(re.findall(r'\b' + word + r'\b', abstract_lower)) for word in buzz)
+        count = len(BUZZWORDS.findall(abstract_lower))
         if count / len(abstract_words) > 0.05:
             add('high_buzzword_density', 'buzzword_density', -2.0)
     if paper['hf_upvotes'] >= 50:
@@ -486,6 +548,33 @@ def _version(paper):
     return _arxiv_parts(paper.get('id'))[1] or _arxiv_parts(paper.get('url'))[1] or 0
 
 
+def _merge_authors(primary, secondary, same_revision):
+    if primary == secondary:
+        return primary
+    names = [author['name'].casefold() for author in primary]
+    other_names = [author['name'].casefold() for author in secondary]
+    counts, other_counts = Counter(names), Counter(other_names)
+    # A same-version subset is an incomplete observation, even for duplicate names.
+    if same_revision and len(names) < len(other_names) and not (counts - other_counts):
+        primary, secondary = secondary, primary
+        names, other_names = other_names, names
+        counts, other_counts = other_counts, counts
+
+    # Repeated names need matching byline positions. A name alone cannot
+    # identify which of two authors supplied an affiliation.
+    aligned = same_revision and names == other_names
+    unique = {name: author for name, author in zip(other_names, secondary)
+              if counts[name] == other_counts[name] == 1}
+    result = []
+    for index, author in enumerate(primary):
+        match = secondary[index] if aligned else unique.get(names[index])
+        affiliations = set(author['affiliations'])
+        if match:
+            affiliations.update(match['affiliations'])
+        result.append({'name': author['name'], 'affiliations': sorted(affiliations)})
+    return result
+
+
 def merge_papers(first, second):
     """Keep newest version and preserve affiliations and source observations."""
     first_key = (_version(first), first.get('updated') or '', 'arxiv' in first['sources'])
@@ -496,19 +585,9 @@ def merge_papers(first, second):
     for key in ('title', 'abstract', 'authors', 'url', 'pdf_url', 'published', 'updated'):
         if not merged.get(key):
             merged[key] = other.get(key)
-    # A same-version subset is an incomplete observation, not evidence of removal.
-    # Across different versions, retain the latest author's list, including removals.
     same_revision = (_version(first) == _version(second)
                      and (_version(first) > 0 or first.get('updated', '') == second.get('updated', '')))
-    if same_revision:
-        preferred_names = {a['name'].casefold() for a in merged['authors']}
-        other_names = {a['name'].casefold() for a in other.get('authors', [])}
-        if preferred_names < other_names:
-            merged['authors'] = other['authors']
-    affiliations = {}
-    for author in first.get('authors', []) + second.get('authors', []):
-        affiliations.setdefault(author['name'].casefold(), set()).update(author['affiliations'])
-    merged['authors'] = [{'name': a['name'], 'affiliations': sorted(affiliations[a['name'].casefold()])} for a in merged['authors']]
+    merged['authors'] = _merge_authors(merged['authors'], other['authors'], same_revision)
     merged['sources'] = sorted(set(first['sources'] + second['sources']))
     merged['hf_featured_dates'] = sorted(set(first['hf_featured_dates'] + second['hf_featured_dates']))
     merged['hf_upvotes'] = max(first['hf_upvotes'], second['hf_upvotes'])
@@ -602,6 +681,13 @@ def main(argv=None, prog=None):
             parser.error('--source file requires --input')
         if args.source != 'file' and args.input is not None:
             parser.error('--input is only valid with --source file')
+        report_path = args.out.resolve() if args.out else None
+        if report_path is not None:
+            for source in (args.config, args.input):
+                if source is None:
+                    continue
+                if report_path == source.resolve() or (report_path.exists() and source.exists() and report_path.samefile(source)):
+                    parser.error('--out must not replace --input or --config')
         cfg = load_config(args.config)
         if args.cluster not in ('all', 'Unclassified') and args.cluster not in cfg['clusters']:
             parser.error('unknown cluster: ' + args.cluster)
@@ -618,6 +704,7 @@ def main(argv=None, prog=None):
         start = args.date - dt.timedelta(days=args.days - 1)
         data_dir = args.data_dir.resolve()
         state_path = data_dir / 'state' / 'papers.json'
+        state = None
         previous = {}
         if state_path.exists():
             state = json.loads(state_path.read_text(encoding='utf-8'))
@@ -655,17 +742,14 @@ def main(argv=None, prog=None):
         run = {'id': run_id, 'status': status, 'created_at': now.isoformat(), 'window': {'start': start.isoformat(), 'end': args.date.isoformat()}, 'sources': sources, 'paper_count': len(papers), 'exit_code': exit_code}
         if input_run is not None:
             run['input_run'] = input_run
-        report_path = args.out.resolve() if args.out else run_dir / 'report.md'
+        if report_path is None:
+            report_path = run_dir / 'report.md'
         paths = {'papers': str(run_dir / 'papers.json'), 'run': str(run_dir / 'run.json'), 'report': str(report_path), 'state': str(state_path)}
         if report_path in (Path(paths['papers']), Path(paths['run']), state_path) or report_path.suffix.lower() == '.json':
             raise ValueError('--out must be a Markdown path distinct from machine data.')
         atomic_json(paths['papers'], {'schema_version': SCHEMA_VERSION, 'run': run, 'papers': papers})
         atomic_text(report_path, render_report(run, papers, cfg, args.cluster, args.top, args.all))
-        if status != 'failed':
-            updated = dict(previous)
-            updated.update({p['id']: p for p in papers})
-            atomic_json(state_path, {'schema_version': SCHEMA_VERSION, 'papers': updated})
-        atomic_json(paths['run'], {'schema_version': SCHEMA_VERSION, **run, 'paths': paths})
+        _publish_run(paths, run, papers, state)
         print(json.dumps({'status': status, 'paper_count': len(papers), 'paths': paths, 'exit_code': exit_code}, ensure_ascii=False))
         return exit_code
     except (OSError, ValueError, KeyError, TypeError, OverflowError) as exc:

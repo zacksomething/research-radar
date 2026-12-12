@@ -471,6 +471,125 @@ class ScoutTests(unittest.TestCase):
         result, _ = self.rendered(review)
         self.assertEqual(result["status"], "partial_source")
 
+    def test_upstream_gaps_remain_visible_in_validation_and_reporting(self):
+        for gap in ({"sources": [{"name": "arxiv", "truncated": True}]},
+                    {"input_run": {"input_run": {"status": "failed"}}}):
+            review = self.prepared()
+            complete_candidate(review)
+            review["paper_bundle"]["run"].update(gap)
+            result, audit = self.rendered(review)
+            with self.subTest(gap=gap):
+                self.assertEqual(scout.validate(self.review_path)["status"], "partial_source")
+                self.assertEqual(audit["source_status"], "partial")
+                self.assertEqual(audit["run"]["status"], "complete")
+                self.assertIn("来源状态: `partial`", Path(result["report"]).read_text())
+
+    def test_review_with_a_missing_paper_is_rejected(self):
+        review = self.prepared()
+        review["paper_bundle"]["run"]["paper_count"] = 2
+        with self.assertRaisesRegex(ValueError, "paper_count"):
+            self.rendered(review)
+
+    def test_prepare_rejects_non_array_byline_before_writing(self):
+        self.bundle["papers"][0]["authors"] = "One Author"
+        self.save(self.papers, self.bundle)
+        with self.assertRaisesRegex(ValueError, "authors"):
+            scout.prepare(self.papers, self.review_path, per_author=True)
+        self.assertFalse(self.review_path.exists())
+
+    def test_per_author_requires_every_selected_byline_slot(self):
+        review = scout.prepare(self.papers, self.review_path, per_author=True)
+        complete_candidate(review)
+        second = review["candidates"].pop()
+        for count in (2, 1):
+            review["selection"]["candidates"] = count
+            self.save(self.review_path, review)
+            with self.subTest(count=count), self.assertRaisesRegex(ValueError, "candidates|author_index"):
+                scout.validate(self.review_path)
+        review["candidates"].append(second)
+        review["selection"]["candidates"] = 2
+        second["author_index"] = None
+        with self.assertRaisesRegex(ValueError, "author_index"):
+            self.rendered(review)
+        self.assertFalse((self.root / "data").exists())
+
+    def test_authorless_and_legacy_packets_can_still_be_reviewed(self):
+        self.bundle["papers"][0]["authors"] = []
+        self.save(self.papers, self.bundle)
+        review = scout.prepare(self.papers, self.review_path, per_author=True)
+        self.assertEqual(scout.validate(self.review_path)["counts"]["pending_candidates"], 1)
+        del review["selection"]["mode"], review["selection"]["candidates"]
+        self.save(self.review_path, review)
+        self.assertEqual(scout.validate(self.review_path)["status"], "needs_review")
+
+    def test_verified_entities_have_separate_ids(self):
+        for collision in ("paper", "person"):
+            review = self.prepared()
+            candidate = complete_candidate(review, known_company=True, stage="c_plus")
+            duplicate_id = candidate["person"]["id"] if collision == "person" else candidate["paper_id"]
+            old_id = candidate["company"]["id"]
+            candidate["company"]["id"] = duplicate_id
+            candidate["relationship"]["company_id"] = duplicate_id
+            candidate["financing"]["company_id"] = duplicate_id
+            for item in review["evidence"]:
+                item["entity_ids"] = [duplicate_id if key == old_id else key for key in item["entity_ids"]]
+            with self.subTest(collision=collision), self.assertRaisesRegex(ValueError, "distinct"):
+                self.rendered(review)
+
+    def test_unconfirmed_role_does_not_appear_as_fact(self):
+        review = self.prepared()
+        candidate = complete_candidate(review, known_company=True)
+        candidate["relationship"].update(status="ambiguous", reason="Conflicting roles")
+        result, audit = self.rendered(review)
+        self.assertEqual(audit["results"][0]["effective_stage"], "unknown")
+        self.assertEqual(audit["results"][0]["candidate"]["relationship"]["type"], "founder")
+        for file in (result["report"], *result["profiles"]):
+            content = Path(file).read_text(encoding="utf-8")
+            self.assertIn(" / 关系有歧义", content)
+            self.assertNotIn(" / founder", content)
+
+    def test_prepare_carries_synthetic_status_from_an_imported_run(self):
+        self.bundle["run"]["input_run"] = {"synthetic_demo": True}
+        self.save(self.papers, self.bundle)
+        scout.prepare(self.papers, self.review_path)
+        self.assertTrue(scout.validate(self.review_path)["synthetic_demo"])
+        result = scout.render(self.review_path, self.root / "data")
+        self.assertIn(scout.SYNTHETIC_BANNER, Path(result["report"]).read_text(encoding="utf-8"))
+
+    def test_rerendering_a_subset_preserves_full_report_and_profiles(self):
+        second = copy.deepcopy(self.bundle["papers"][0])
+        second["id"] = "arxiv:synthetic-002"
+        self.bundle["papers"].append(second)
+        self.save(self.papers, self.bundle)
+        full = self.prepared()
+        complete_candidate(full)
+        first, _ = self.rendered(full)
+        original = {Path(p): Path(p).read_bytes() for p in
+                    (first["report"], first["evidence"], *first["profiles"])}
+        subset = self.prepared(limit=1)
+        other, _ = self.rendered(subset)
+        self.assertNotEqual(first["report"], other["report"])
+        self.assertEqual(self.rendered(subset)[0], other)
+        for path, content in original.items():
+            self.assertEqual(path.read_bytes(), content)
+
+    def test_full_render_preserves_legacy_unscoped_subset(self):
+        review = self.prepared()
+        complete_candidate(review)
+        run = review["paper_bundle"]["run"]
+        folder = self.root / "data" / "Research"
+        folder.mkdir(parents=True)
+        legacy_base = folder / ("团队雷达_" + run["id"])
+        legacy_report = legacy_base.with_suffix(".md")
+        legacy_audit = legacy_base.with_suffix(".evidence.json")
+        legacy_report.write_text("Old filtered report")
+        self.save(legacy_audit, {"run": run, "results": [], "selection": {"mode": "per_author"}})
+        before = legacy_audit.read_bytes()
+        result, _ = self.rendered(review)
+        self.assertEqual(result, self.rendered(review)[0])
+        self.assertEqual(legacy_report.read_text(), "Old filtered report")
+        self.assertEqual(legacy_audit.read_bytes(), before)
+
     def test_invalid_profile_and_parameters_are_rejected(self):
         profile = scout.load_profile()
         profile["weights"]["technical"] = 0.99
@@ -550,9 +669,12 @@ class ScoutTests(unittest.TestCase):
         first = complete_candidate(review)
         second = review["candidates"][1]
         second["person"]["id"] = "synthetic:person:002"
-        _, audit = self.rendered(review)
+        result, audit = self.rendered(review)
         self.assertEqual(audit["selection"]["selected"], 1)
         self.assertEqual([r["status"] for r in audit["results"]], ["scored", "needs_review"])
+        report = Path(result["report"]).read_text(encoding="utf-8")
+        self.assertIn("Second Author（待核实）", report)
+        self.assertIn(Path(result["evidence"]).name, report)
         second["person"]["id"] = first["person"]["id"]
         with self.assertRaisesRegex(ValueError, "same paper and person.id"):
             self.rendered(review)

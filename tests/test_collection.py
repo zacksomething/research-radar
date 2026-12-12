@@ -111,6 +111,19 @@ class CollectionUnitTests(unittest.TestCase):
         self.assertFalse(c.keyword_match('MATH', 'mathematical'))
         self.assertTrue(c.keyword_match('world model', 'world-model'))
 
+    def test_grouped_terms_preserve_boundaries_and_config_changes(self):
+        rules = {'Methods': {'include': ['agent', 'agent models', 'C++'],
+                             'include_case_sensitive': ['ACT'], 'exclude': ['video game']}}
+        for text, matched in [('agent_models', True), ('agentic', False), ('C++', True),
+                              ('act', False), ('ACT', True), ('ACT in a VIDEO-game', False)]:
+            with self.subTest(text=text):
+                self.assertEqual(c.matching_clusters(paper(title=text, abstract=''), rules),
+                                 ['Methods'] if matched else [])
+        rules['Methods']['include'].append('agentic')
+        self.assertEqual(c.matching_clusters(paper(title='agentic', abstract=''), rules), ['Methods'])
+        _, signals = c.score_paper(paper(title='MMLU, math, COCO and ACT', abstract=''), {})
+        self.assertIn('benchmark_mentioned:COCO,MMLU (+1.5)', signals)
+
     def test_prior_fixed_branches_and_signals(self):
         ten = c.score_paper(paper(hf_upvotes=10), {})[0]
         fifty = c.score_paper(paper(hf_upvotes=50), {})[0]
@@ -154,6 +167,18 @@ class CollectionUnitTests(unittest.TestCase):
             self.assertEqual([a['name'] for a in merged['authors']], ['A'])
         stored = c.prepare_papers([revised], {full['id']: full}, CFG)[0]
         self.assertEqual([a['name'] for a in stored['authors']], ['A'])
+
+    def test_repeated_author_names_keep_positions_and_their_own_affiliations(self):
+        full = paper(authors=[{'name': 'A', 'affiliations': ['North']},
+                              {'name': 'A', 'affiliations': ['South']}, 'B'])
+        rerun = c.prepare_papers([full], {full['id']: full}, CFG)[0]
+        self.assertEqual(rerun['authors'], full['authors'])
+        self.assertEqual(rerun['change'], 'seen')
+        partial = paper(authors=[{'name': 'A', 'affiliations': ['Unclear']}, 'B'])
+        for observations in ([full, partial], [partial, full]):
+            with self.subTest(first_count=len(observations[0]['authors'])):
+                merged = c.prepare_papers(observations, {}, CFG)[0]
+                self.assertEqual(merged['authors'], full['authors'])
 
     def test_dated_external_revision_can_correct_an_author_list(self):
         full = paper(id='external:report', url='https://example.org/report',
@@ -216,6 +241,29 @@ class CollectionUnitTests(unittest.TestCase):
         self.assertEqual(result['status'], 'partial')
         self.assertEqual(result['attempts'], 4)
         self.assertEqual(result['errors'], ['offline'])
+
+    def test_arxiv_bad_record_keeps_good_neighbors_and_raw_pagination_offset(self):
+        first = feed(200, 201).replace(b'<name>A &amp; B</name>', b'<name/>', 1)
+        last = feed(1, 201).replace(b'2609.00000', b'2609.00200')
+        client = Mock()
+        client.get.side_effect = [(first, 1), (last, 1)]
+        day = dt.date(2026, 9, 18)
+        records, result = c.fetch_arxiv(CFG, day, day, client, 201)
+        self.assertEqual(len(records), 200)
+        self.assertEqual(records[-1]['id'], 'arxiv:2609.00200')
+        self.assertEqual(result['status'], 'partial')
+        self.assertFalse(result['truncated'])
+        self.assertIn('record 1', result['errors'][0])
+        self.assertIn('start=200&max_results=1', client.get.call_args.args[0])
+
+    def test_arxiv_all_invalid_records_fail(self):
+        client = Mock()
+        client.get.return_value = (feed(1, 1).replace(b'<name>A &amp; B</name>', b'<name/>'), 1)
+        day = dt.date(2026, 9, 18)
+        records, result = c.fetch_arxiv(CFG, day, day, client, 10)
+        self.assertEqual(records, [])
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('record 1', result['errors'][0])
 
     def test_bounded_network_retries(self):
         with patch.object(c.urllib.request, 'urlopen', side_effect=OSError('offline')) as request, patch.object(c.time, 'sleep'):
@@ -366,6 +414,72 @@ class CollectionCliTests(unittest.TestCase):
                 c.atomic_text(target, 'new')
         self.assertEqual(target.read_text(), 'old')
         self.assertEqual(list(self.root.glob('.target.json.*')), [])
+
+    def test_failed_manifest_write_does_not_mark_papers_seen(self):
+        write_json = c.atomic_json
+
+        def fail_manifest(path, value):
+            if Path(path).name == 'run.json':
+                raise OSError('manifest write failed')
+            write_json(path, value)
+
+        with patch.object(c, 'atomic_json', side_effect=fail_manifest):
+            code, failed = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertFalse(Path(failed['paths']['state']).exists())
+        code, retry = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(Path(retry['paths']['papers']).read_text())['papers'][0]['change'], 'new')
+
+    def test_report_cannot_replace_config_or_input_even_when_not_named_json(self):
+        for source, flag in ((self.input, '--input'), (self.config, '--config')):
+            alternate = source.with_suffix('.yaml' if flag == '--config' else '.txt')
+            alternate.write_bytes(source.read_bytes())
+            with self.subTest(flag=flag):
+                code, result = self.run_main(self.args + [flag, str(alternate), '--out', str(alternate)])
+                self.assertEqual(code, 2)
+                self.assertEqual(result['status'], 'invalid_args')
+                self.assertEqual(alternate.read_bytes(), source.read_bytes())
+
+    def test_state_write_failure_keeps_previous_state_and_no_success_manifest(self):
+        _, initial = self.run_main()
+        state = Path(initial['paths']['state'])
+        original = state.read_bytes()
+        self.input.write_text(json.dumps([paper(abstract='New text')]))
+        write_json = c.atomic_json
+
+        def fail_state(path, value):
+            if Path(path) == state:
+                raise OSError('state write failed')
+            write_json(path, value)
+
+        with patch.object(c, 'atomic_json', side_effect=fail_state):
+            code, failed = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertFalse(Path(failed['paths']['run']).exists())
+        self.assertEqual(state.read_bytes(), original)
+
+    def test_last_manifest_rename_failure_rolls_back_existing_state(self):
+        _, initial = self.run_main()
+        state = Path(initial['paths']['state'])
+        original = state.read_bytes()
+        self.input.write_text(json.dumps([paper(abstract='Updated observations')]))
+        replace = c.os.replace
+
+        def fail_final_rename(source, destination):
+            path = Path(destination)
+            if path.name == 'run.json' and path.parent.parent.name == 'runs':
+                raise OSError('final publication failed')
+            return replace(source, destination)
+
+        with patch.object(c.os, 'replace', side_effect=fail_final_rename):
+            code, failed = self.run_main()
+        self.assertEqual(code, 1)
+        self.assertFalse(Path(failed['paths']['run']).exists())
+        self.assertEqual(state.read_bytes(), original)
+        code, retry = self.run_main()
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(Path(retry['paths']['papers']).read_text())['papers'][0]['change'], 'updated')
 
     def test_corrupt_state_is_not_overwritten(self):
         path = self.root / 'data' / 'state' / 'papers.json'

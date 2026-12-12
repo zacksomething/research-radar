@@ -24,7 +24,11 @@ import yaml
 
 REVIEW_SCHEMA = "research-radar-scout/v2"
 LEGACY_REVIEW_SCHEMA = "research-radar-scout/v1"
-STATUSES = {"verified", "ambiguous", "not_found", "inaccessible", "unknown", "stale"}
+FACT_LABELS = {
+    "verified": "已核实", "ambiguous": "有歧义", "not_found": "未查到",
+    "inaccessible": "来源不可访问", "unknown": "待核实", "stale": "已过期",
+}
+STATUSES = set(FACT_LABELS)
 ASSESSMENTS = ("technical", "team", "thesis_fit", "reachability")
 EVIDENCE_KINDS = {
     "paper_full_text", "paper_abstract", "code", "independent_evaluation",
@@ -174,6 +178,29 @@ def new_candidate(paper, author_index=None):
     }
 
 
+def _index_bundle(bundle):
+    """Use the same paper identity and count checks before and after review."""
+    _require(isinstance(bundle, dict) and bundle.get("schema_version") == 1,
+             "paper_bundle schema_version must be 1")
+    run = bundle.get("run")
+    _require(isinstance(run, dict), "paper_bundle.run must be an object")
+    run_id = _text(run.get("id"), "run.id")
+    _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id) is not None,
+             "run.id contains unsafe filename characters")
+    _require(isinstance(bundle.get("papers"), list), "paper_bundle.papers must be an array")
+    papers = {}
+    for paper in bundle["papers"]:
+        _require(isinstance(paper, dict), "each paper must be an object")
+        pid = _text(paper.get("id"), "paper.id")
+        _require(pid not in papers, "duplicate paper id: " + pid)
+        _require(paper.get("authors") is None or isinstance(paper["authors"], list),
+                 "paper.authors must be an array")
+        papers[pid] = paper
+    _require(run.get("paper_count", len(papers)) == len(papers),
+             "run.paper_count does not match paper_bundle.papers")
+    return run_id, papers
+
+
 def prepare(papers_path, output_path, limit=None, overwrite=False, per_author=False, paper_ids=None, cluster=None):
     """Keep the complete source bundle; explicit limit, cluster or paper_ids mark omitted papers.
 
@@ -196,27 +223,15 @@ def prepare(papers_path, output_path, limit=None, overwrite=False, per_author=Fa
     if cluster is not None:
         cluster = _text(cluster, "cluster")
     bundle = _read_json(papers_path)
-    _require(isinstance(bundle, dict) and bundle.get("schema_version") == 1,
-             "papers schema_version must be 1")
-    _require(isinstance(bundle.get("run"), dict), "papers.run must be an object")
-    _text(bundle["run"].get("id"), "papers.run.id")
-    papers = bundle.get("papers")
-    _require(isinstance(papers, list), "papers must be an array")
-    papers_by_id = {}
+    _, papers_by_id = _index_bundle(bundle)
+    papers = bundle["papers"]
     for paper in papers:
-        _require(isinstance(paper, dict), "each paper must be an object")
-        paper_id = _text(paper.get("id"), "paper.id")
-        _require(paper_id not in papers_by_id, "duplicate paper id: " + paper_id)
-        papers_by_id[paper_id] = paper
         _text(paper.get("title"), "paper.title")
     requested_ids = None
     if paper_ids is not None:
-        requested_ids = []
-        for raw_id in paper_ids:
-            pid = _text(raw_id, "paper_id")
+        requested_ids = list(dict.fromkeys(_text(raw_id, "paper_id") for raw_id in paper_ids))
+        for pid in requested_ids:
             _require(pid in papers_by_id, "unknown paper_id: " + pid)
-            if pid not in requested_ids:
-                requested_ids.append(pid)
         pool = [papers_by_id[pid] for pid in requested_ids]
     else:
         pool = list(papers)
@@ -242,7 +257,7 @@ def prepare(papers_path, output_path, limit=None, overwrite=False, per_author=Fa
     selected_ids = {p["id"] for p in selected}
     candidates = []
     for paper in selected:
-        authors = paper.get("authors") if isinstance(paper.get("authors"), list) else []
+        authors = paper.get("authors")
         if per_author and authors:
             candidates.extend(new_candidate(paper, index) for index in range(len(authors)))
         else:
@@ -269,6 +284,8 @@ def prepare(papers_path, output_path, limit=None, overwrite=False, per_author=Fa
         "evidence": [],
         "candidates": candidates,
     }
+    if _is_synthetic_run(bundle["run"]):
+        review["synthetic_demo"] = True
     _write_json(output_path, review)
     return review
 
@@ -521,8 +538,12 @@ def _assess_candidate_inner(cid, paper_id, candidate, papers, evidence, profile,
     for field, value in (("person", person), ("company", company)):
         if value["status"] == "verified":
             entity_id = _text(value.get("id"), field + ".id")
+            _require(entity_id == value["id"] and entity_id not in papers,
+                     field + ".id must be trimmed and distinct from paper IDs")
             _text(value.get("name"), field + ".name")
             _refs(value, field, evidence, required=True, entity=entity_id)
+    if person["status"] == "verified" and company["status"] == "verified":
+        _require(person["id"] != company["id"], "person.id and company.id must be distinct")
     if person["status"] == "verified":
         _text(person.get("role"), "person.role")
         person_norm = normalized_name(person["name"])
@@ -725,33 +746,91 @@ def _commit_render(artifacts, obsolete, data_dir):
                 print("scout: output publication status is unchanged; staging cleanup failed at {}: {}".format(staging, exc), file=sys.stderr)
 
 
+def _run_history(run):
+    """Walk the original collection and intermediate imports recorded in a JSON bundle."""
+    while isinstance(run, dict):
+        yield run
+        run = run.get("input_run")
+
+
 def _is_synthetic_run(run):
-    """Detect synthetic markers on the run or any upstream imported input_run."""
-    seen = set()
-    current = run
-    while isinstance(current, dict) and id(current) not in seen:
-        seen.add(id(current))
-        if current.get("synthetic_demo") is True:
-            return True
-        current = current.get("input_run")
-    return False
+    return any(item.get("synthetic_demo") is True for item in _run_history(run))
+
+
+def _source_status(run):
+    # Legacy bundles can list source names without individual diagnostics.
+    status = run.get("status", "unknown")
+    if status not in ("complete", "success", "ok"):
+        return status
+    for item in _run_history(run):
+        if item.get("status") in ("failed", "partial") or item.get("truncated"):
+            return "partial"
+        sources = item.get("sources", [])
+        _require(isinstance(sources, list), "run.sources must be an array")
+        for source in sources:
+            if isinstance(source, str):
+                continue
+            _require(isinstance(source, dict), "run.sources entries must be objects or names")
+            if source.get("truncated") or source.get("status") in ("failed", "partial"):
+                return "partial"
+    return status
 
 
 def _format_labels(result):
     candidate = result["candidate"]
     person, company, relation, financing = [candidate[k] for k in ("person", "company", "relationship", "financing")]
-    stage_label = (financing["stage"] + " (" + financing["confidence"] + ")") if financing["status"] == "verified" else "unknown (" + financing["status"] + ")"
-    if financing["stage"] != "unknown" and result.get("effective_stage") == "unknown":
-        stage_label = "unknown; 已记录 " + financing["stage"] + " (" + financing["status"] + "; 未用于评分)"
-    company_label = ((company.get("name") or "未知") + " (" + company["status"] + ") / "
-                     + (relation.get("type") or relation["status"]))
+    if financing["stage"] == "unknown":
+        stage_label = FACT_LABELS[financing["status"]]
+    elif result.get("effective_stage") == "unknown":
+        stage_label = "{}（{}，未用于评分）".format(financing["stage"], FACT_LABELS[financing["status"]])
+    else:
+        stage_label = "{} ({})".format(financing["stage"], financing["confidence"])
+    company_label = FACT_LABELS[company["status"]]
+    if company.get("name"):
+        company_label = "{}（{}）".format(company["name"], company_label)
+    if relation["status"] == "verified":
+        company_label += " / " + relation["type"]
+    elif relation["status"] != "unknown" or company.get("name"):
+        company_label += " / 关系" + FACT_LABELS[relation["status"]]
     person_name = person.get("name")
     listed_name = person.get("listed_name")
-    if person_name and listed_name and normalized_name(listed_name) != normalized_name(person_name):
+    if person["status"] != "verified":
+        person_label = FACT_LABELS[person["status"]]
+        if listed_name or person_name:
+            person_label = "{}（{}）".format(listed_name or person_name, person_label)
+    elif listed_name and normalized_name(listed_name) != normalized_name(person_name):
         person_label = "{} (署名: {})".format(person_name, listed_name)
     else:
         person_label = person_name
     return person_label, company_label, stage_label
+
+
+def _validate_selection(selection, papers, candidates):
+    slots = {}
+    for candidate in candidates:
+        pid = candidate["paper_id"].strip()
+        slots.setdefault(pid, []).append(candidate.get("author_index"))
+    omitted = sorted(set(papers) - set(slots))
+    _require(isinstance(selection, dict) and isinstance(selection.get("omitted_paper_ids"), list)
+             and all(isinstance(value, str) for value in selection["omitted_paper_ids"])
+             and sorted(selection["omitted_paper_ids"]) == omitted,
+             "selection.omitted_paper_ids must account for every paper without a candidate")
+    _require(selection.get("total") == len(papers) and selection.get("selected") == len(slots),
+             "selection counts do not match bundle")
+    # Older packets may predate the explicit mode and candidate count.
+    mode = selection.get("mode", "paper")
+    _require(mode in ("paper", "per_author"), "invalid selection.mode")
+    _require(selection.get("candidates", len(candidates)) == len(candidates),
+             "selection.candidates does not match the number of candidates")
+    for pid, indices in slots.items():
+        pinned = [index for index in indices if index is not None]
+        _require(len(pinned) == len(set(pinned)), "duplicate candidate for the same paper author_index")
+        if mode == "per_author":
+            authors = papers[pid].get("authors")
+            expected = set(range(len(authors))) if authors else {None}
+            _require(len(indices) == len(expected) and set(indices) == expected,
+                     "per_author selection requires one candidate for every author_index of " + pid)
+    return omitted
 
 
 def _evaluate_review(review_path, profile_path=None):
@@ -763,20 +842,10 @@ def _evaluate_review(review_path, profile_path=None):
     synthetic = review.get("synthetic_demo") is True
     profile = load_profile(profile_path)
     bundle = review.get("paper_bundle")
-    _require(isinstance(bundle, dict) and bundle.get("schema_version") == 1, "review needs original paper_bundle")
-    _require(isinstance(bundle.get("run"), dict), "paper_bundle.run must be an object")
-    run_id = _text(bundle["run"].get("id"), "run.id")
+    run_id, papers = _index_bundle(bundle)
     _date(review.get("as_of"), "review.as_of")
     as_of = _parse_date(review["as_of"])
     _require(as_of <= _today(), "review.as_of is in the future")
-    _require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", run_id) is not None, "run.id contains unsafe filename characters")
-    _require(isinstance(bundle.get("papers"), list), "paper_bundle.papers must be an array")
-    papers = {}
-    for paper in bundle["papers"]:
-        _require(isinstance(paper, dict), "each paper must be an object")
-        pid = _text(paper.get("id"), "paper.id")
-        _require(pid not in papers, "duplicate paper id: " + pid)
-        papers[pid] = paper
     _require(synthetic or not _is_synthetic_run(bundle["run"]),
              "paper bundle is synthetic but the review is not marked synthetic_demo")
     evidence = _evidence_index(review, as_of, synthetic=synthetic)
@@ -785,18 +854,13 @@ def _evaluate_review(review_path, profile_path=None):
     results = [assess_candidate(c, papers, evidence, profile, as_of=as_of) for c in candidates]
     _require(len({r["candidate_id"] for r in results}) == len(results), "duplicate candidate id")
     # Several authors of one paper may be candidates; the same byline slot or person may not repeat.
-    slots = [(c["paper_id"], c.get("author_index")) for c in candidates if c.get("author_index") is not None]
-    _require(len(set(slots)) == len(slots), "duplicate candidate for the same paper author_index")
-    people = [(c["paper_id"], c["person"]["id"]) for c in candidates if c["person"].get("id")]
+    people = [(c["paper_id"].strip(), c["person"]["id"]) for c in candidates if c["person"].get("id")]
     _require(len(set(people)) == len(people), "duplicate candidate for the same paper and person.id")
-    omitted = sorted(set(papers) - {r["paper_id"] for r in results})
+    person_ids = {c["person"]["id"] for c in candidates if c["person"]["status"] == "verified"}
+    company_ids = {c["company"]["id"] for c in candidates if c["company"]["status"] == "verified"}
+    _require(person_ids.isdisjoint(company_ids), "person and company IDs must be distinct across candidates")
     selection = review.get("selection")
-    _require(isinstance(selection, dict) and isinstance(selection.get("omitted_paper_ids"), list)
-             and all(isinstance(value, str) for value in selection["omitted_paper_ids"])
-             and sorted(selection["omitted_paper_ids"]) == omitted,
-             "selection.omitted_paper_ids must account for every paper without a candidate")
-    _require(selection.get("total") == len(papers) and selection.get("selected") == len({r["paper_id"] for r in results}),
-             "selection counts do not match bundle")
+    omitted = _validate_selection(selection, papers, candidates)
     ranked = sorted((r for r in results if r["status"] == "scored"), key=lambda r: (-r["score"], r["candidate_id"]))
     # Multiple papers about the same company or person yield one outreach suggestion
     # and prevent duplicate researcher dossiers from colliding on person.id.
@@ -818,14 +882,15 @@ def _evaluate_review(review_path, profile_path=None):
     out_of_scope = [r for r in results if r["status"] == "out_of_scope"]
     excluded_stage = [r for r in results if r["status"] == "excluded_stage"]
     overall_status = "needs_review" if pending or omitted else "complete"
-    if bundle["run"].get("status") not in {"complete", "success", "ok"}:
+    source_status = _source_status(bundle["run"])
+    if source_status not in ("complete", "success", "ok"):
         overall_status = "partial_source" if overall_status == "complete" else "needs_review_partial_source"
     return {
         "review": review, "synthetic": synthetic, "profile": profile, "bundle": bundle,
         "run_id": run_id, "as_of": as_of, "papers": papers, "selection": selection,
         "results": results, "ranked": ranked, "unique": unique, "pending": pending,
         "omitted": omitted, "out_of_scope": out_of_scope, "excluded_stage": excluded_stage,
-        "overall_status": overall_status,
+        "overall_status": overall_status, "source_status": source_status,
     }
 
 
@@ -839,6 +904,7 @@ def validate(review_path, profile_path=None):
         "as_of": state["as_of"].isoformat(),
         "synthetic_demo": state["synthetic"],
         "status": state["overall_status"],
+        "source_status": state["source_status"],
         "counts": {
             "scored_candidates": len(state["ranked"]),
             "unique_entities": len(state["unique"]),
@@ -863,15 +929,33 @@ def render(review_path, data_dir, profile_path=None, top=10):
     displayed = selected + pending[:max(0, top - len(selected))]
     target = Path(data_dir) / "Research"
     target.mkdir(parents=True, exist_ok=True)
-    stem = "团队雷达_" + run_id
+    # Older versions also put filtered reports at the unscoped run path.
+    output_id = run_id
+    mode = selection.get("mode", "paper")
+    previous_audit = None
+    legacy_path = target / ("团队雷达_" + run_id + ".evidence.json")
+    if not omitted and mode == "paper" and legacy_path.exists():
+        previous_audit = _read_json(legacy_path)
+        _require(isinstance(previous_audit, dict), "Existing audit must be an object")
+    previous_selection = (previous_audit or {}).get("selection", {})
+    _require(isinstance(previous_selection, dict), "Invalid selection in existing audit")
+    if (omitted or mode == "per_author" or previous_selection.get("omitted_paper_ids")
+            or previous_selection.get("mode") == "per_author"):
+        scope = json.dumps([mode, sorted(set(papers) - set(omitted))], ensure_ascii=False)
+        output_id += "_" + _stable_id("scope", scope)
+        previous_audit = None
+    stem = "团队雷达_" + output_id
     report_path = target / (stem + ".md")
     audit_path = target / (stem + ".evidence.json")
-    rows = ["# 团队雷达 {} · {} · 已评分 {} · 待审候选 {} · 未选论文 {}\n".format(
-                run_id, overall_status, len(unique), len(pending), len(omitted))]
+    rows = ["# 团队雷达 {} · {}\n".format(run_id, overall_status)]
     if synthetic:
         rows.append("> " + SYNTHETIC_BANNER + "\n")
+    rows.append("- {}评审 · 选中论文 {}/{} · 未选论文 {} · 待审候选 {}".format(
+        "逐作者" if mode == "per_author" else "逐篇", selection["selected"], len(papers), len(omitted), len(pending)))
+    rows.append("- 已评分候选 {} · 去重后 {} · 本表展示 {} · [查看证据与评分]({})".format(
+        len(ranked), len(unique), len(displayed), audit_path.name))
     rows.append("- 研究截止日: `{}` · 来源状态: `{}` · 阶段排除: {} · 范围外: {} · 重复实体合并: {}\n".format(
-        as_of.isoformat(), _md(bundle["run"].get("status", "unknown")),
+        as_of.isoformat(), _md(state["source_status"]),
         len(excluded_stage), len(out_of_scope), duplicate_entities))
     rows.extend([
         "| # | 论文 | 研究者 | 机构 | 公司/关系 | 阶段(置信) | 推送分 | 状态 |",
@@ -890,7 +974,7 @@ def render(review_path, data_dir, profile_path=None, top=10):
     audit = {"schema_version": 1, "review_schema": REVIEW_SCHEMA, "run": bundle["run"],
              "as_of": as_of.isoformat(), "prepared_at": review.get("prepared_at"),
              "as_of_history": review.get("as_of_history", []), "synthetic_demo": synthetic,
-             "status": overall_status, "profile": profile, "selection": selection,
+             "status": overall_status, "source_status": state["source_status"], "profile": profile, "selection": selection,
              "counts": {"scored_candidates": len(ranked), "unique_entities": len(unique),
                         "pending_candidates": len(pending), "omitted_unreviewed": len(omitted),
                         "out_of_scope": len(out_of_scope), "excluded_stage": len(excluded_stage),
@@ -898,7 +982,7 @@ def render(review_path, data_dir, profile_path=None, top=10):
              "evidence": review["evidence"], "results": results,
              "limitations": "Validation checks references and entity consistency, not whether cited pages substantiate human/model claims."}
     profile_paths = []
-    generated = Path(data_dir) / "Researchers" / "generated" / run_id
+    generated = Path(data_dir) / "Researchers" / "generated" / output_id
     _require(not generated.is_symlink(), "Generated run directory must not be a symlink: " + str(generated))
     artifacts = {report_path: "\n".join(rows) + "\n"}
     for result in selected[:3]:
@@ -932,7 +1016,8 @@ def render(review_path, data_dir, profile_path=None, top=10):
     obsolete = []
     previous_person_files = set()
     if audit_path.exists():
-        previous_audit = _read_json(audit_path)
+        if previous_audit is None:
+            previous_audit = _read_json(audit_path)
         previous_run = previous_audit.get("run") if isinstance(previous_audit, dict) else None
         _require(isinstance(previous_run, dict) and previous_run.get("id") == run_id,
                  "Existing audit does not match this run; preserve it and choose another data directory.")

@@ -60,7 +60,9 @@ research-radar scout validate --review data/review.json
 research-radar scout render --review data/review.json --data-dir data --top 10
 ```
 
-- **Validate & deliver**: Run `scout validate` first to catch schema, date, host, or entity-binding errors without writing files; then run `scout render`. Pass `--profile /path/to/scout_rubric.yml` for custom scoring criteria (editable template: [resources/scout_rubric.yml](resources/scout_rubric.yml); check with `research-radar doctor --profile ...`). Fix validation errors by correcting evidence or lowering claims to `unknown`, never by fabricating URLs, using placeholder/private hosts (`example.org`, `*.invalid`, `localhost`, single-label hosts, private IPs), or backdating dates. Inspect the team table, companion `.evidence.json`, and top-3 dossiers in `Researchers/generated/`, and deliver links with a concise summary of findings, coverage gaps, and open questions.
+Use the same `--profile` for validation and rendering when using a [custom scoring rubric](resources/scout_rubric.yml). Correct evidence errors or lower unsupported claims to `unknown`. Read `status`, `source_status`, and the counts even when `valid` is true. Report pending work and source gaps. Keep the synthetic label on any result derived from demo inputs.
+
+Use the paths in the render response (`report`, `evidence`, `profiles`) to inspect and link the team table, audit record, and up to three dossiers. Different paper subsets and per-author reports can share a run ID. Summarize the findings and open questions.
 
 ## Routine runs
 

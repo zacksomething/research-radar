@@ -3,6 +3,7 @@
 import contextlib
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -116,6 +117,42 @@ class CommandLineTests(unittest.TestCase):
     def test_synthetic_helper_rejects_real_input(self):
         with self.assertRaises(ValueError):
             fill_synthetic_review({"paper_bundle": {"papers": [{"id": "arxiv:2601.00001", "title": "A real-looking paper"}]}})
+
+    def test_demo_refuses_to_mix_with_non_demo_collection_state(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory)
+            source = root / "papers.json"
+            source.write_text('[{"id":"external:test","title":"Example paper"}]', encoding="utf-8")
+            self.assertEqual(main(["sweep", "--source", "file", "--input", str(source), "--data-dir", directory]), 0)
+            state = root / "state" / "papers.json"
+            original = state.read_bytes()
+            with contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["demo", "--data-dir", directory]), 2)
+            self.assertEqual(state.read_bytes(), original)
+            self.assertFalse((root / "synthetic-input.json").exists())
+
+    def test_demo_publication_failure_preserves_previous_review_and_allows_retry(self):
+        with tempfile.TemporaryDirectory() as directory, contextlib.redirect_stdout(io.StringIO()):
+            root = Path(directory).resolve()
+            manifest = root / "demo-manifest.json"
+            review = root / "synthetic-review.json"
+            self.assertEqual(main(["demo", "--data-dir", directory]), 0)
+            original = (review.read_bytes(), manifest.read_bytes())
+            replace = os.replace
+            interrupted = False
+
+            def fail_manifest(source, destination):
+                nonlocal interrupted
+                if Path(destination) == manifest and not interrupted:
+                    interrupted = True
+                    raise OSError("simulated manifest failure")
+                return replace(source, destination)
+
+            with mock.patch("os.replace", side_effect=fail_manifest), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(main(["demo", "--data-dir", directory]), 2)
+            self.assertTrue(interrupted)
+            self.assertEqual((review.read_bytes(), manifest.read_bytes()), original)
+            self.assertEqual(main(["demo", "--data-dir", directory]), 0)
 
     def test_demo_refuses_unowned_review_without_touching_other_data(self):
         with tempfile.TemporaryDirectory() as directory:
